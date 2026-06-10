@@ -1,6 +1,8 @@
 import { app, BrowserWindow, shell } from "electron";
 import { join } from "path";
 import { electronApp, optimizer, is } from "@electron-toolkit/utils";
+import { SQLiteStorageAdapter } from "./sqliteAdapter";
+import { registerStorageIpc } from "./storageIpc";
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -31,8 +33,16 @@ function createWindow(): void {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   electronApp.setAppUserModelId("com.njmventures.lociiq");
+
+  // SQLite lives in userData (survives app updates); all renderer access
+  // goes through the IPC handlers — never expose the adapter directly.
+  const adapter = await new SQLiteStorageAdapter(
+    join(app.getPath("userData"), "lociiq.sqlite")
+  ).init();
+  registerStorageIpc(adapter);
+
   app.on("browser-window-created", (_, window) => {
     optimizer.watchWindowShortcuts(window);
   });
