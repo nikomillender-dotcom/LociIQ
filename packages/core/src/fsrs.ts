@@ -5,8 +5,9 @@ import {
   Rating,
   State,
   type Card as FSRSCard,
+  type ReviewLog as FSRSReviewLog,
 } from "ts-fsrs";
-import type { Card } from "./models";
+import type { Card, ReviewLog } from "./models";
 
 const params = generatorParameters({ enable_fuzz: true });
 const f = fsrs(params);
@@ -69,15 +70,95 @@ const ratingMap: Record<1 | 2 | 3 | 4, ReviewRating> = {
   4: Rating.Easy,
 };
 
+// Map a ts-fsrs review log to our ReviewLog. lastElapsedDays comes ONLY from
+// here — it is the elapsed days as of the PREVIOUS review and is not stored on
+// Card, so a ReviewLog cannot be reconstructed from a Card snapshot alone.
+function fsrsLogToReviewLog(
+  log: FSRSReviewLog,
+  cardId: string,
+  rating: 1 | 2 | 3 | 4,
+  idFn: () => string
+): ReviewLog {
+  return {
+    id: idFn(),
+    cardId,
+    rating,
+    // log.state is the card's state at review time (pre-transition), per revlog convention
+    state: stateToString[log.state],
+    due: log.due.getTime(),
+    stability: log.stability,
+    difficulty: log.difficulty,
+    elapsedDays: log.elapsed_days,
+    lastElapsedDays: log.last_elapsed_days,
+    scheduledDays: log.scheduled_days,
+    review: log.review.getTime(),
+  };
+}
+
+const defaultIdFn = (): string => crypto.randomUUID();
+
 /**
- * Schedule a card after a review. Returns an updated Card with new FSRS fields.
+ * Review a card: returns the rescheduled Card AND the ReviewLog to persist,
+ * both derived from a single ts-fsrs scheduling pass at `reviewTime`.
+ * rating: 1=Again, 2=Hard, 3=Good, 4=Easy
+ *
+ * Callers driving a review session should prefer previewSchedule (to show
+ * per-rating interval hints) and reuse the chosen outcome, so the displayed
+ * hint exactly matches what is committed — fuzz is seeded from reviewTime, so
+ * a second pass at a later timestamp would drift.
+ */
+export function reviewCard(
+  card: Card,
+  rating: 1 | 2 | 3 | 4,
+  reviewTime: Date,
+  idFn: () => string = defaultIdFn
+): { card: Card; log: ReviewLog } {
+  const scheduling = f.repeat(cardToFSRS(card), reviewTime);
+  const item = scheduling[ratingMap[rating]];
+  return {
+    card: fsrsCardToCard(item.card, card),
+    log: fsrsLogToReviewLog(item.log, card.id, rating, idFn),
+  };
+}
+
+export interface ScheduleOutcome {
+  card: Card;
+  log: ReviewLog;
+  /** ms from reviewTime until the new due date — the source of truth for interval hints. */
+  intervalMs: number;
+}
+
+/**
+ * Preview all four rating outcomes from a SINGLE scheduling pass at `reviewTime`.
+ * The review-queue UI shows formatInterval(outcome.intervalMs) on each rating
+ * button, then on rate reuses the chosen outcome's card+log for the commit —
+ * guaranteeing the hint equals the applied interval.
+ */
+export function previewSchedule(
+  card: Card,
+  reviewTime: Date,
+  idFn: () => string = defaultIdFn
+): Record<1 | 2 | 3 | 4, ScheduleOutcome> {
+  const scheduling = f.repeat(cardToFSRS(card), reviewTime);
+  const build = (rating: 1 | 2 | 3 | 4): ScheduleOutcome => {
+    const item = scheduling[ratingMap[rating]];
+    const newCard = fsrsCardToCard(item.card, card);
+    return {
+      card: newCard,
+      log: fsrsLogToReviewLog(item.log, card.id, rating, idFn),
+      intervalMs: newCard.due - reviewTime.getTime(),
+    };
+  };
+  return { 1: build(1), 2: build(2), 3: build(3), 4: build(4) };
+}
+
+/**
+ * Schedule a card after a review, returning only the updated Card.
+ * Thin wrapper over reviewCard for callers that don't need the ReviewLog.
  * rating: 1=Again, 2=Hard, 3=Good, 4=Easy
  */
 export function scheduleReview(card: Card, rating: 1 | 2 | 3 | 4, reviewTime: Date): Card {
-  const fsrsCard = cardToFSRS(card);
-  const scheduling = f.repeat(fsrsCard, reviewTime);
-  const result = scheduling[ratingMap[rating]].card;
-  return fsrsCardToCard(result, card);
+  return reviewCard(card, rating, reviewTime).card;
 }
 
 /** Returns cards due by `now`, sorted by due ascending, up to `limit`. */
